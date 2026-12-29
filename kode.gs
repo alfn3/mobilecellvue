@@ -3215,7 +3215,8 @@ function syncDatastokbaruFromFirestore(options) {
 
       const snapUpdatedAt = snapDoc.fields.updatedAt ? String(parseFirestoreNumber(snapDoc.fields.updatedAt)) : '0';
       const expUpdatedAt = snapDoc.fields.expensesUpdatedAt ? String(parseFirestoreNumber(snapDoc.fields.expensesUpdatedAt)) : '0';
-      const stateKey = `SYNC_STATE_${map.resellerCode}_${shiftId}_${todayStr}`;
+      const activeDate = (snapDoc.fields.date && snapDoc.fields.date.stringValue) ? String(snapDoc.fields.date.stringValue) : todayStr;
+      const stateKey = `SYNC_STATE_${map.resellerCode}_${shiftId}_${activeDate}`;
       const currentStamp = `${snapUpdatedAt}|${expUpdatedAt}`;
       const prevStamp = props.getProperty(stateKey) || '';
 
@@ -3233,7 +3234,7 @@ function syncDatastokbaruFromFirestore(options) {
       const saldoAkhirField = snapDoc.fields.saldoElektrikAkhir;
       const saldoAkhir = saldoAkhirField ? parseFirestoreNumber(saldoAkhirField) : null;
       const expenses = shouldFetchExpenses
-        ? fetchTodayExpensesForShift(map.resellerCode, shiftId, todayStr)
+        ? fetchTodayExpensesForShift(map.resellerCode, shiftId, activeDate)
         : null;
 
       const sheet = ssStok.getSheetByName(targetTabName);
@@ -3937,6 +3938,10 @@ function onDatastokbaruEdit(e) {
 
   // 1. PENGELUARAN (N15:N28 nominal, R15:R28 keterangan)
   if (isPengeluaran) {
+    const snapDoc = fetchFirestoreDocument(snapPath);
+    const activeDate = (snapDoc && snapDoc.fields && snapDoc.fields.date && snapDoc.fields.date.stringValue)
+      ? String(snapDoc.fields.date.stringValue)
+      : todayStr;
     const expId = `SEED_${target.shiftId}_R${row}`;
     const expPath = `${basePath}/expenses/${expId}`;
     const rowVals = sheet.getRange(row, 14, 1, 5).getDisplayValues()[0]; // N..R
@@ -3953,7 +3958,7 @@ function onDatastokbaruEdit(e) {
         note: stringValue(ketRaw || 'Biaya'),
         attachmentName: { nullValue: null },
         timeString: stringValue(nowTime),
-        date: stringValue(todayStr),
+        date: stringValue(activeDate),
         shift: stringValue(target.shift),
         shiftId: stringValue(target.shiftId),
         operator: stringValue('Edit Sheet'),
@@ -3961,7 +3966,7 @@ function onDatastokbaruEdit(e) {
       }, ['id', 'category', 'amount', 'note', 'attachmentName', 'timeString', 'date', 'shift', 'shiftId', 'operator', 'createdAt']);
     }
     patchFirestoreDocument(snapPath, { expensesUpdatedAt: integerValue(nowMs) }, ['expensesUpdatedAt']);
-    updateSyncStampProperty(target.resellerCode, target.shiftId, todayStr, null, nowMs);
+    updateSyncStampProperty(target.resellerCode, target.shiftId, activeDate, null, nowMs);
     return;
   }
 
@@ -4086,4 +4091,130 @@ function onDatastokbaruEdit(e) {
       }
     }
   }
+}
+
+
+// ============================================================================
+// ROLLOVER HARIAN: datastokbaru -> FIRESTORE shift_snapshots (1x sehari, 04:00-05:00)
+// Hemat kuota (no-cost): hanya 1 write per shift (~6 write/hari total).
+// ============================================================================
+
+function setupDailyRolloverSyncTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'syncDailyRolloverSheetToFirestore')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('syncDailyRolloverSheetToFirestore')
+    .timeBased()
+    .everyDays(1)
+    .atHour(4)
+    .create();
+  Logger.log('✅ Trigger syncDailyRolloverSheetToFirestore aktif setiap hari pukul 04:00-05:00.');
+}
+
+function syncDailyRolloverSheetToFirestore() {
+  const startedAt = Date.now();
+  const ssDb = SpreadsheetApp.openById(CONFIG.DB_ID);
+  const ssStok = SpreadsheetApp.openById(CONFIG.STOK_ID);
+  const mappings = getResellerShiftMappings(ssDb);
+  if (mappings.length === 0) {
+    Logger.log('⚠️ Mapping kode_reseller di konter_list kosong.');
+    return { success: false, msg: 'Mapping kode_reseller kosong.' };
+  }
+
+  const todayStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  const nowMs = Date.now();
+  let updatedSnapshots = 0;
+
+  mappings.forEach(map => {
+    const shiftConfigs = [
+      { shift: 'PAGI', shiftId: 'TODAY_PAGI', tabName: map.tabPagi },
+      { shift: 'SORE', shiftId: 'TODAY_SORE', tabName: map.tabSore }
+    ];
+
+    shiftConfigs.forEach(sc => {
+      if (!sc.tabName) return;
+      const sheet = ssStok.getSheetByName(sc.tabName);
+      if (!sheet) {
+        Logger.log(`⚠️ Tab '${sc.tabName}' tidak ditemukan di datastokbaru.`);
+        return;
+      }
+
+      const parsed = readStockItemsFromSheet(sheet);
+      const snapshotItems = parsed.items.map(item => {
+        const itemId = makeProductId(item.category, item.subCategory, item.itemName);
+        return {
+          itemId: itemId,
+          itemCode: itemId,
+          itemName: item.itemName,
+          category: item.category,
+          subCategory: item.subCategory,
+          initialStock: item.initialStock,
+          topupStock: item.topupStock,
+          physicalStock: item.physicalStock,
+          soldStock: Math.max(0, item.initialStock + item.topupStock - item.physicalStock),
+          unitPrice: item.unitPrice
+        };
+      });
+
+      const snapPath = `resellers/${map.resellerCode}/shift_snapshots/${sc.shiftId}`;
+      const ok = patchFirestoreDocument(snapPath, {
+        shiftId: stringValue(sc.shiftId),
+        date: stringValue(todayStr),
+        shift: stringValue(sc.shift),
+        status: stringValue('OPEN'),
+        saldoElektrikAwal: integerValue(parsed.saldoElektrikAwal),
+        saldoElektrikTopup: integerValue(parsed.saldoElektrikTopup),
+        saldoElektrikAkhir: integerValue(parsed.saldoElektrikAkhir),
+        uangCash: {
+          arrayValue: {
+            values: parsed.uangCash.map(u => ({
+              mapValue: {
+                fields: {
+                  row: integerValue(u.row),
+                  urut: integerValue(u.urut),
+                  nama: stringValue(u.nama),
+                  harga: integerValue(u.harga)
+                }
+              }
+            }))
+          }
+        },
+        items: {
+          arrayValue: {
+            values: snapshotItems.map(it => ({
+              mapValue: {
+                fields: {
+                  itemId: stringValue(it.itemId),
+                  itemCode: stringValue(it.itemCode),
+                  itemName: stringValue(it.itemName),
+                  category: stringValue(it.category),
+                  subCategory: stringValue(it.subCategory),
+                  initialStock: integerValue(it.initialStock),
+                  topupStock: integerValue(it.topupStock),
+                  physicalStock: integerValue(it.physicalStock),
+                  soldStock: integerValue(it.soldStock),
+                  unitPrice: integerValue(it.unitPrice)
+                }
+              }
+            }))
+          }
+        },
+        updatedAt: integerValue(nowMs),
+        expensesUpdatedAt: integerValue(nowMs)
+      }, [
+        'shiftId', 'date', 'shift', 'status',
+        'saldoElektrikAwal', 'saldoElektrikTopup', 'saldoElektrikAkhir',
+        'uangCash', 'items', 'updatedAt', 'expensesUpdatedAt'
+      ]);
+
+      if (ok) {
+        updateSyncStampProperty(map.resellerCode, sc.shiftId, todayStr, nowMs, nowMs);
+        updatedSnapshots++;
+      }
+    });
+  });
+
+  const elapsed = Date.now() - startedAt;
+  Logger.log(`✅ Rollover harian selesai dalam ${elapsed}ms • Snapshot diperbarui: ${updatedSnapshots}`);
+  return { success: true, updatedSnapshots, elapsedMs: elapsed };
 }

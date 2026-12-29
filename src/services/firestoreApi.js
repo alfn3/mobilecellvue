@@ -62,13 +62,17 @@ export async function firestoreGetStok(payload) {
   const today = getTodayDateStr()
   const basePath = `resellers/${resellerCode}`
   const snapshotRef = doc(db, `${basePath}/shift_snapshots/${shiftId}`)
-  const commentsQuery = query(collection(db, `${basePath}/stock_comments`), where('date', '==', today))
-  const expensesQuery = query(collection(db, `${basePath}/expenses`), where('date', '==', today))
 
-  // Hemat read (no-cost): hanya baca 1 doc snapshot + komentar & pengeluaran HARI INI.
+  // Baca snapshot dulu untuk mengetahui tanggal shift aktif (penting saat lewat jam 00:00 sebelum rollover 04:00-05:00)
+  const snapDoc = await getDoc(snapshotRef)
+  const activeDate = (snapDoc.exists() && snapDoc.data()?.date) ? String(snapDoc.data().date) : today
+
+  const commentsQuery = query(collection(db, `${basePath}/stock_comments`), where('date', '==', activeDate))
+  const expensesQuery = query(collection(db, `${basePath}/expenses`), where('date', '==', activeDate))
+
+  // Hemat read (no-cost): hanya baca komentar & pengeluaran sesuai tanggal shift aktif.
   // Koleksi stocks penuh hanya dibaca sebagai fallback jika snapshot belum ada.
-  const [snapDoc, commentsSnap, expensesSnap] = await Promise.all([
-    getDoc(snapshotRef),
+  const [commentsSnap, expensesSnap] = await Promise.all([
     getDocs(commentsQuery),
     getDocs(expensesQuery)
   ])
@@ -123,7 +127,7 @@ export async function firestoreGetStok(payload) {
   const expenseResults = []
   expensesSnap.forEach((d) => {
     const e = d.data() || {}
-    if (e.date && e.date !== today) return
+    if (e.date && e.date !== activeDate) return
     if (e.shiftId && e.shiftId !== shiftId) return
     expenseResults.push({
       id: e.id || d.id,
@@ -199,7 +203,13 @@ export async function firestoreBatchUpdateStok(payload) {
 
   const batch = writeBatch(db)
   const snapshotItems = []
+  const cashUpdates = []
   let newSaldoElektrikAkhir = null
+
+  const snapRef = doc(db, `${basePath}/shift_snapshots/${shiftId}`)
+  const existingSnap = await getDoc(snapRef)
+  const existingSnapData = existingSnap.exists() ? (existingSnap.data() || {}) : {}
+  const activeDate = existingSnapData.date ? String(existingSnapData.date) : today
 
   items.forEach((item) => {
     const newSisa = Number(String(item.stokBaru ?? item.stok ?? '0').replace(/[^\d-]/g, '')) || 0
@@ -207,6 +217,16 @@ export async function firestoreBatchUpdateStok(payload) {
     // Khusus Saldo Listrik / Elektrik: simpan ke field saldoElektrikAkhir di shift_snapshots
     if (item.tipe === 'saldo' || String(item.kategori || '').toLowerCase() === 'elektrik') {
       newSaldoElektrikAkhir = newSisa
+      return
+    }
+
+    // Khusus Uang Cash (tipe 'info'): update array uangCash di shift_snapshots, JANGAN buat card stok baru
+    if (item.tipe === 'info' || String(item.kategori || '').toLowerCase() === 'uang') {
+      cashUpdates.push({
+        row: Number(item.row) || 0,
+        nama: String(item.nama || ''),
+        harga: newSisa
+      })
       return
     }
 
@@ -241,7 +261,7 @@ export async function firestoreBatchUpdateStok(payload) {
       const mutId = `${shiftId}_${itemId}_${nowMs}`
       batch.set(doc(db, `${basePath}/stock_mutations/${mutId}`), {
         id: mutId,
-        date: today,
+        date: activeDate,
         shift,
         shiftId,
         itemCode,
@@ -278,11 +298,9 @@ export async function firestoreBatchUpdateStok(payload) {
   }
 
   // Update snapshot shift aktif (TODAY_PAGI / TODAY_SORE)
-  const snapRef = doc(db, `${basePath}/shift_snapshots/${shiftId}`)
-  const existingSnap = await getDoc(snapRef)
   const existingMap = new Map()
-  if (existingSnap.exists() && Array.isArray(existingSnap.data()?.items)) {
-    existingSnap.data().items.forEach((it) => existingMap.set(it.itemId || it.itemCode, it))
+  if (Array.isArray(existingSnapData.items)) {
+    existingSnapData.items.forEach((it) => existingMap.set(it.itemId || it.itemCode, it))
   }
   snapshotItems.forEach((it) => {
     const key = it.itemId || it.itemCode
@@ -292,7 +310,7 @@ export async function firestoreBatchUpdateStok(payload) {
 
   const snapUpdate = {
     shiftId,
-    date: today,
+    date: activeDate,
     shift,
     status: 'OPEN',
     updatedAt: nowMs,
@@ -301,6 +319,28 @@ export async function firestoreBatchUpdateStok(payload) {
   }
   if (newSaldoElektrikAkhir !== null) {
     snapUpdate.saldoElektrikAkhir = newSaldoElektrikAkhir
+  }
+  if (cashUpdates.length > 0) {
+    const curCash = Array.isArray(existingSnapData.uangCash)
+      ? existingSnapData.uangCash.map((u) => ({ ...u }))
+      : []
+    cashUpdates.forEach((cu) => {
+      const idx = curCash.findIndex(
+        (u) => (cu.row > 0 && Number(u.row) === cu.row) || (cu.nama && String(u.nama) === cu.nama)
+      )
+      if (idx >= 0) {
+        curCash[idx].harga = cu.harga
+        if (cu.nama) curCash[idx].nama = cu.nama
+      } else {
+        curCash.push({
+          row: cu.row || 48 + curCash.length,
+          urut: curCash.length,
+          nama: cu.nama,
+          harga: cu.harga
+        })
+      }
+    })
+    snapUpdate.uangCash = curCash
   }
 
   await setDoc(snapRef, snapUpdate, { merge: true })
@@ -319,12 +359,14 @@ export async function firestoreSaveStockComment(payload) {
   const shiftId = getShiftId(shift)
   const commentId = payload?.baris || makeDocId('cmt', `${shiftId}_${payload?.produk || payload?.nama}_${payload?.tipe || 'awal'}`)
   const isTopup = String(payload?.komentar || payload?.tipe || '').toLowerCase().includes('topup')
+  const snapDoc = await getDoc(doc(db, `resellers/${resellerCode}/shift_snapshots/${shiftId}`))
+  const activeDate = (snapDoc.exists() && snapDoc.data()?.date) ? String(snapDoc.data().date) : getTodayDateStr()
 
   await setDoc(
     doc(db, `resellers/${resellerCode}/stock_comments/${commentId}`),
     {
       id: commentId,
-      date: getTodayDateStr(),
+      date: activeDate,
       shift,
       shiftId,
       itemCode: payload?.itemCode || payload?.produk || '',
@@ -363,6 +405,9 @@ export async function firestoreBatchTambahPengeluaran(payload) {
   const shiftId = getShiftId(shift)
   const operator = String(payload?.user || localStorage.getItem('USER_NAME') || 'Kasir')
   const today = getTodayDateStr()
+  const snapRef = doc(db, `resellers/${resellerCode}/shift_snapshots/${shiftId}`)
+  const snapDoc = await getDoc(snapRef)
+  const activeDate = (snapDoc.exists() && snapDoc.data()?.date) ? String(snapDoc.data().date) : today
   const nowMs = Date.now()
   const nowTime = new Date(nowMs).toTimeString().slice(0, 5)
   const batch = writeBatch(db)
@@ -378,7 +423,7 @@ export async function firestoreBatchTambahPengeluaran(payload) {
       note,
       attachmentName: null,
       timeString: nowTime,
-      date: today,
+      date: activeDate,
       shift,
       shiftId,
       operator,
@@ -387,7 +432,7 @@ export async function firestoreBatchTambahPengeluaran(payload) {
   })
 
   await batch.commit()
-  await setDoc(doc(db, `resellers/${resellerCode}/shift_snapshots/${shiftId}`), { expensesUpdatedAt: nowMs }, { merge: true })
+  await setDoc(snapRef, { expensesUpdatedAt: nowMs }, { merge: true })
   return { success: true, msg: `${expenses.length} pengeluaran berhasil disimpan ke Firestore!` }
 }
 
