@@ -1,0 +1,430 @@
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  setDoc,
+  deleteDoc,
+  writeBatch,
+  query,
+  where
+} from 'firebase/firestore'
+import { db, isFirebaseConfigured } from './firebase'
+
+function getTodayDateStr() {
+  const now = new Date()
+  const y = now.getFullYear()
+  const m = String(now.getMonth() + 1).padStart(2, '0')
+  const d = String(now.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+function normalizeShift(shift) {
+  const s = String(shift || '').trim().toUpperCase()
+  return s.includes('SORE') ? 'SORE' : 'PAGI'
+}
+
+function getShiftId(shift) {
+  return `TODAY_${normalizeShift(shift)}`
+}
+
+function getResellerCode(payload) {
+  return String(
+    payload?.kodeReseller ||
+      payload?.resellerCode ||
+      import.meta.env.VITE_DEFAULT_RESELLER_CODE ||
+      localStorage.getItem('RESELLER_CODE') ||
+      localStorage.getItem('STORE_NAME') ||
+      ''
+  ).trim().toUpperCase()
+}
+
+function makeDocId(prefix, raw) {
+  return `${prefix}_${String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')}`
+}
+
+export function canUseFirestoreStock() {
+  return import.meta.env.VITE_USE_FIRESTORE_STOCK === 'true' && isFirebaseConfigured
+}
+
+export async function firestoreGetStok(payload) {
+  const resellerCode = getResellerCode(payload)
+  if (!resellerCode) {
+    return { success: false, msg: 'Kode reseller belum diatur untuk Firestore.' }
+  }
+  const shift = normalizeShift(payload?.shift || localStorage.getItem('USER_SHIFT'))
+  const shiftId = getShiftId(shift)
+
+  const today = getTodayDateStr()
+  const basePath = `resellers/${resellerCode}`
+  const snapshotRef = doc(db, `${basePath}/shift_snapshots/${shiftId}`)
+  const commentsQuery = query(collection(db, `${basePath}/stock_comments`), where('date', '==', today))
+  const expensesQuery = query(collection(db, `${basePath}/expenses`), where('date', '==', today))
+
+  // Hemat read (no-cost): hanya baca 1 doc snapshot + komentar & pengeluaran HARI INI.
+  // Koleksi stocks penuh hanya dibaca sebagai fallback jika snapshot belum ada.
+  const [snapDoc, commentsSnap, expensesSnap] = await Promise.all([
+    getDoc(snapshotRef),
+    getDocs(commentsQuery),
+    getDocs(expensesQuery)
+  ])
+
+  const activeComments = {}
+  commentsSnap.forEach((d) => {
+    const c = d.data()
+    if (!c) return
+    const key = String(c.itemCode || c.itemName || d.id).toLowerCase()
+    if (!activeComments[key]) activeComments[key] = {}
+    if (String(c.correctionField || '').toUpperCase() === 'TOPUP_STOCK') {
+      activeComments[key].topup = { id: d.id, value: c.reportedValue ?? '' }
+    } else {
+      activeComments[key].awal = { id: d.id, value: c.reportedValue ?? '' }
+    }
+  })
+
+  const snapshotItems = snapDoc.exists() && Array.isArray(snapDoc.data()?.items)
+    ? snapDoc.data().items
+    : null
+
+  let rawItems = snapshotItems
+  if (!rawItems || rawItems.length === 0) {
+    const stocksSnap = await getDocs(collection(db, `${basePath}/stocks`))
+    rawItems = stocksSnap.docs.map((d) => ({ id: d.id, ...d.data() }))
+  }
+
+  const results = rawItems.map((item, idx) => {
+    const itemKey = String(item.itemCode || item.itemName || item.id || idx).toLowerCase()
+    const comment = activeComments[itemKey] || {}
+    return {
+      id: item.id || item.itemId || item.itemCode || String(idx),
+      itemCode: item.itemCode || item.id || '',
+      kategori: item.category || item.kategori || 'Aksesoris',
+      brand: item.subCategory || item.brand || '-',
+      nama: item.itemName || item.nama || '',
+      awal: String(item.initialStock ?? item.awal ?? 0),
+      topup: String(item.topupStock ?? item.topup ?? 0),
+      stok: String(item.physicalStock ?? item.stok ?? 0),
+      harga: String(item.unitPrice ?? item.harga ?? 0),
+      tipe: item.tipe || 'barang',
+      row: item.row || idx + 3,
+      awalReported: Boolean(comment.awal),
+      topupReported: Boolean(comment.topup),
+      awalReportedVal: comment.awal ? String(comment.awal.value) : '',
+      topupReportedVal: comment.topup ? String(comment.topup.value) : '',
+      rowAwal: comment.awal ? comment.awal.id : '',
+      rowTopup: comment.topup ? comment.topup.id : ''
+    }
+  })
+
+  const expenseResults = []
+  expensesSnap.forEach((d) => {
+    const e = d.data() || {}
+    if (e.date && e.date !== today) return
+    if (e.shiftId && e.shiftId !== shiftId) return
+    expenseResults.push({
+      id: e.id || d.id,
+      row: d.id,
+      kategori: 'Pengeluaran',
+      brand: '-',
+      nama: e.note || e.ket || 'Biaya',
+      awal: '0',
+      topup: '0',
+      stok: '0',
+      harga: String(e.amount ?? e.nominal ?? 0),
+      tipe: 'uang',
+      timeString: e.timeString || '',
+      createdAt: e.createdAt || 0
+    })
+  })
+  expenseResults.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+
+  const snapData = snapDoc.exists() ? (snapDoc.data() || {}) : {}
+  const uangCashResults = Array.isArray(snapData.uangCash)
+    ? snapData.uangCash.map((u, i) => ({
+        kategori: 'Uang',
+        row: u.row || 48 + i,
+        nama: u.nama || '',
+        harga: String(u.harga ?? 0),
+        tipe: 'info',
+        urut: u.urut ?? i
+      }))
+    : []
+
+  const saldoResult = snapDoc.exists()
+    ? [{
+        kategori: 'Elektrik',
+        row: 65,
+        nama: 'Saldo Listrik',
+        awal: String(snapData.saldoElektrikAwal ?? 0),
+        topup: String(snapData.saldoElektrikTopup ?? 0),
+        stok: String(snapData.saldoElektrikAkhir ?? snapData.saldoElektrikAwal ?? 0),
+        tipe: 'saldo'
+      }]
+    : []
+
+  return {
+    success: true,
+    msg: 'Data Loaded (Firestore)',
+    data: [...results, ...expenseResults, ...uangCashResults, ...saldoResult],
+    _metadata: {
+      cached: false,
+      source: 'firestore',
+      shiftId,
+      timestamp: Date.now()
+    }
+  }
+}
+
+export async function firestoreBatchUpdateStok(payload) {
+  const resellerCode = getResellerCode(payload)
+  if (!resellerCode) {
+    return { success: false, msg: 'Kode reseller belum diatur untuk Firestore.' }
+  }
+  const shift = normalizeShift(payload?.shift || localStorage.getItem('USER_SHIFT'))
+  const shiftId = getShiftId(shift)
+  const operator = String(payload?.user || localStorage.getItem('USER_NAME') || 'Kasir')
+  const today = getTodayDateStr()
+  const nowMs = Date.now()
+  const nowTime = new Date(nowMs).toTimeString().slice(0, 5)
+  const basePath = `resellers/${resellerCode}`
+
+  const items = Array.isArray(payload?.items) ? payload.items : []
+  if (items.length === 0) {
+    return { success: false, msg: 'Tidak ada item stok untuk disimpan.' }
+  }
+
+  const batch = writeBatch(db)
+  const snapshotItems = []
+  let newSaldoElektrikAkhir = null
+
+  items.forEach((item) => {
+    const newSisa = Number(String(item.stokBaru ?? item.stok ?? '0').replace(/[^\d-]/g, '')) || 0
+
+    // Khusus Saldo Listrik / Elektrik: simpan ke field saldoElektrikAkhir di shift_snapshots
+    if (item.tipe === 'saldo' || String(item.kategori || '').toLowerCase() === 'elektrik') {
+      newSaldoElektrikAkhir = newSisa
+      return
+    }
+
+    const itemCode = String(item.itemCode || item.id || makeDocId('item', item.nama))
+    const itemId = String(item.id || itemCode)
+    const awal = Number(String(item.awal ?? '0').replace(/[^\d-]/g, '')) || 0
+    const topup = Number(String(item.topup ?? '0').replace(/[^\d-]/g, '')) || 0
+    const oldSisa = Number(String(item.stok ?? '0').replace(/[^\d-]/g, '')) || 0
+    const newSold = Math.max(0, awal + topup - newSisa)
+    const diff = newSisa - oldSisa
+
+    const stockData = {
+      id: itemId,
+      itemCode,
+      itemName: String(item.nama || ''),
+      category: String(item.kategori || 'Aksesoris'),
+      subCategory: String(item.brand || ''),
+      initialStock: awal,
+      topupStock: topup,
+      physicalStock: newSisa,
+      soldStock: newSold,
+      unitPrice: Number(String(item.harga || '0').replace(/[^\d-]/g, '')) || 0,
+      lastAuditedTime: nowTime,
+      shift,
+      shiftId,
+      updatedAt: nowMs
+    }
+
+    batch.set(doc(db, `${basePath}/stocks/${itemId}`), stockData, { merge: true })
+
+    if (diff !== 0) {
+      const mutId = `${shiftId}_${itemId}_${nowMs}`
+      batch.set(doc(db, `${basePath}/stock_mutations/${mutId}`), {
+        id: mutId,
+        date: today,
+        shift,
+        shiftId,
+        itemCode,
+        itemName: stockData.itemName,
+        type: diff > 0 ? 'IN' : 'OUT',
+        qty: diff,
+        stockBefore: oldSisa,
+        stockAfter: newSisa,
+        unitPrice: stockData.unitPrice,
+        refType: 'OPNAME',
+        refId: itemId,
+        operator,
+        note: `Update:${newSisa} (${shiftId})`,
+        createdAt: nowMs
+      })
+    }
+
+    snapshotItems.push({
+      itemId,
+      itemCode,
+      itemName: stockData.itemName,
+      category: stockData.category,
+      subCategory: stockData.subCategory,
+      initialStock: awal,
+      topupStock: topup,
+      physicalStock: newSisa,
+      soldStock: newSold,
+      unitPrice: stockData.unitPrice
+    })
+  })
+
+  if (snapshotItems.length > 0) {
+    await batch.commit()
+  }
+
+  // Update snapshot shift aktif (TODAY_PAGI / TODAY_SORE)
+  const snapRef = doc(db, `${basePath}/shift_snapshots/${shiftId}`)
+  const existingSnap = await getDoc(snapRef)
+  const existingMap = new Map()
+  if (existingSnap.exists() && Array.isArray(existingSnap.data()?.items)) {
+    existingSnap.data().items.forEach((it) => existingMap.set(it.itemId || it.itemCode, it))
+  }
+  snapshotItems.forEach((it) => {
+    const key = it.itemId || it.itemCode
+    const prev = existingMap.get(key) || {}
+    existingMap.set(key, { ...prev, ...it })
+  })
+
+  const snapUpdate = {
+    shiftId,
+    date: today,
+    shift,
+    status: 'OPEN',
+    updatedAt: nowMs,
+    updatedBy: operator,
+    items: Array.from(existingMap.values())
+  }
+  if (newSaldoElektrikAkhir !== null) {
+    snapUpdate.saldoElektrikAkhir = newSaldoElektrikAkhir
+  }
+
+  await setDoc(snapRef, snapUpdate, { merge: true })
+
+  return {
+    success: true,
+    msg: `${items.length} Data Berhasil Diupdate (Firestore)!`,
+    _clientAction: 'REFRESH_CACHE'
+  }
+}
+
+export async function firestoreSaveStockComment(payload) {
+  const resellerCode = getResellerCode(payload)
+  if (!resellerCode) return { success: false, msg: 'Kode reseller belum diatur.' }
+  const shift = normalizeShift(payload?.shift || localStorage.getItem('USER_SHIFT'))
+  const shiftId = getShiftId(shift)
+  const commentId = payload?.baris || makeDocId('cmt', `${shiftId}_${payload?.produk || payload?.nama}_${payload?.tipe || 'awal'}`)
+  const isTopup = String(payload?.komentar || payload?.tipe || '').toLowerCase().includes('topup')
+
+  await setDoc(
+    doc(db, `resellers/${resellerCode}/stock_comments/${commentId}`),
+    {
+      id: commentId,
+      date: getTodayDateStr(),
+      shift,
+      shiftId,
+      itemCode: payload?.itemCode || payload?.produk || '',
+      itemName: payload?.produk || payload?.nama || '',
+      correctionField: isTopup ? 'TOPUP_STOCK' : 'INITIAL_STOCK',
+      reportedValue: Number(String(payload?.komentar || '').replace(/[^\d]/g, '')) || 0,
+      comment: String(payload?.komentar || ''),
+      operator: String(payload?.user || localStorage.getItem('USER_NAME') || ''),
+      createdAt: Date.now()
+    },
+    { merge: true }
+  )
+
+  return { success: true, msg: 'Laporan berhasil disimpan ke Firestore!', data: { row: commentId } }
+}
+
+export async function firestoreDeleteStockComment(payload) {
+  const resellerCode = getResellerCode(payload)
+  const commentId = String(payload?.baris || payload?.id || '').trim()
+  if (!resellerCode || !commentId) return { success: false, msg: 'ID laporan tidak valid.' }
+  await deleteDoc(doc(db, `resellers/${resellerCode}/stock_comments/${commentId}`))
+  return { success: true, msg: 'Laporan berhasil dihapus dari Firestore!' }
+}
+
+export async function firestoreBatchTambahPengeluaran(payload) {
+  const resellerCode = getResellerCode(payload)
+  if (!resellerCode) {
+    return { success: false, msg: 'Kode reseller belum diatur untuk Firestore.' }
+  }
+  const expenses = Array.isArray(payload?.expenses) ? payload.expenses : []
+  if (expenses.length === 0) {
+    return { success: false, msg: 'Tidak ada pengeluaran untuk disimpan.' }
+  }
+
+  const shift = normalizeShift(payload?.shift || localStorage.getItem('USER_SHIFT'))
+  const shiftId = getShiftId(shift)
+  const operator = String(payload?.user || localStorage.getItem('USER_NAME') || 'Kasir')
+  const today = getTodayDateStr()
+  const nowMs = Date.now()
+  const nowTime = new Date(nowMs).toTimeString().slice(0, 5)
+  const batch = writeBatch(db)
+
+  expenses.forEach((exp, idx) => {
+    const id = `EXP_${nowMs}_${idx}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`
+    const amount = Number(exp.nominal ?? exp.amount) || 0
+    const note = String(exp.ket ?? exp.note ?? '').trim()
+    batch.set(doc(db, `resellers/${resellerCode}/expenses/${id}`), {
+      id,
+      category: 'Biaya Operasional',
+      amount,
+      note,
+      attachmentName: null,
+      timeString: nowTime,
+      date: today,
+      shift,
+      shiftId,
+      operator,
+      createdAt: nowMs + idx
+    })
+  })
+
+  await batch.commit()
+  await setDoc(doc(db, `resellers/${resellerCode}/shift_snapshots/${shiftId}`), { expensesUpdatedAt: nowMs }, { merge: true })
+  return { success: true, msg: `${expenses.length} pengeluaran berhasil disimpan ke Firestore!` }
+}
+
+export async function firestoreEditPengeluaran(payload) {
+  const resellerCode = getResellerCode(payload)
+  const expId = String(payload?.row || payload?.id || '').trim()
+  if (!resellerCode || !expId) {
+    return { success: false, msg: 'ID pengeluaran tidak valid.' }
+  }
+  const shift = normalizeShift(payload?.shift || localStorage.getItem('USER_SHIFT'))
+  const shiftId = getShiftId(shift)
+  const amount = Number(payload?.nominal ?? payload?.amount) || 0
+  const note = String(payload?.ket ?? payload?.note ?? '').trim()
+  const nowMs = Date.now()
+
+  await setDoc(
+    doc(db, `resellers/${resellerCode}/expenses/${expId}`),
+    {
+      amount,
+      note,
+      updatedAt: nowMs
+    },
+    { merge: true }
+  )
+  await setDoc(doc(db, `resellers/${resellerCode}/shift_snapshots/${shiftId}`), { expensesUpdatedAt: nowMs }, { merge: true })
+  return { success: true, msg: 'Pengeluaran berhasil diperbarui di Firestore!' }
+}
+
+export async function firestoreHapusPengeluaran(payload) {
+  const resellerCode = getResellerCode(payload)
+  const expId = String(payload?.row || payload?.id || '').trim()
+  if (!resellerCode || !expId) {
+    return { success: false, msg: 'ID pengeluaran tidak valid.' }
+  }
+  const shift = normalizeShift(payload?.shift || localStorage.getItem('USER_SHIFT'))
+  const shiftId = getShiftId(shift)
+  await deleteDoc(doc(db, `resellers/${resellerCode}/expenses/${expId}`))
+  await setDoc(doc(db, `resellers/${resellerCode}/shift_snapshots/${shiftId}`), { expensesUpdatedAt: Date.now() }, { merge: true })
+  return { success: true, msg: 'Pengeluaran berhasil dihapus dari Firestore!' }
+}

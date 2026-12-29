@@ -832,9 +832,16 @@ const saveAll = async () => {
         const item = store.stockCache.find(i => getItemKey(i) === key)
         if (item) {
           itemsToUpdate.push({
+            id: item.id,
+            itemCode: item.itemCode || item.id,
+            brand: item.brand,
             nama: item.nama,
             kategori: item.kategori,
             row: item.row,
+            awal: item.awal,
+            topup: item.topup,
+            stok: item.stok,
+            harga: item.harga,
             stokBaru: store.unsavedChanges[key],
             tipe: item.tipe
           })

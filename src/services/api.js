@@ -1,8 +1,54 @@
+import {
+  canUseFirestoreStock,
+  firestoreGetStok,
+  firestoreBatchUpdateStok,
+  firestoreSaveStockComment,
+  firestoreDeleteStockComment,
+  firestoreBatchTambahPengeluaran,
+  firestoreEditPengeluaran,
+  firestoreHapusPengeluaran
+} from './firestoreApi'
+
 const apiCache = new Map();
 const CACHE_TTL = 15000; // 15 detik cache dalam memori untuk mencegah request berulang
 
 export async function callApi(action, payload, options = {}) {
   const { forceRefresh = false } = options;
+
+  // Routing bertahap ke Firestore untuk aksi stok opname saat VITE_USE_FIRESTORE_STOCK=true
+  if (canUseFirestoreStock()) {
+    try {
+      if (action === 'getStok') return await firestoreGetStok(payload);
+      if (action === 'batchUpdateStok') {
+        clearApiCache();
+        return await firestoreBatchUpdateStok(payload);
+      }
+      if (action === 'simpanLaporanSalah' || action === 'editLaporanSalah') {
+        clearApiCache();
+        return await firestoreSaveStockComment(payload);
+      }
+      if (action === 'hapusLaporanSalah') {
+        clearApiCache();
+        return await firestoreDeleteStockComment(payload);
+      }
+      if (action === 'batchTambahPengeluaran') {
+        clearApiCache();
+        return await firestoreBatchTambahPengeluaran(payload);
+      }
+      if (action === 'editPengeluaran') {
+        clearApiCache();
+        return await firestoreEditPengeluaran(payload);
+      }
+      if (action === 'hapusPengeluaran') {
+        clearApiCache();
+        return await firestoreHapusPengeluaran(payload);
+      }
+    } catch (fsErr) {
+      console.error(`Firestore action ${action} failed:`, fsErr);
+      return { success: false, msg: fsErr?.message || 'Gagal terhubung ke Firestore' };
+    }
+  }
+
   const url = import.meta.env.VITE_API_URL;
   
   if (!url || url.includes('YOUR_SCRIPT_ID')) {

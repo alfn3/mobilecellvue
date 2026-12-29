@@ -14,7 +14,8 @@ export const store = reactive({
     name: localStorage.getItem('USER_NAME') || 'Guest',
     store: localStorage.getItem('STORE_NAME') || '',
     shift: localStorage.getItem('USER_SHIFT') || '',
-    email: localStorage.getItem('USER_EMAIL') || ''
+    email: localStorage.getItem('USER_EMAIL') || '',
+    resellerCode: localStorage.getItem('RESELLER_CODE') || ''
   },
   status: {
     isAbsen: localStorage.getItem('IS_ABSEN') === 'true',
@@ -30,11 +31,17 @@ export const store = reactive({
     this.user.store = user.konter || user.store || '';
     this.user.shift = user.shift || '';
     this.user.email = user.email || '';
+    this.user.resellerCode = String(user.kodeReseller || user.resellerCode || '').trim().toUpperCase();
     
     localStorage.setItem('USER_NAME', this.user.name);
     localStorage.setItem('STORE_NAME', this.user.store);
     localStorage.setItem('USER_SHIFT', this.user.shift);
     localStorage.setItem('USER_EMAIL', this.user.email);
+    if (this.user.resellerCode) {
+      localStorage.setItem('RESELLER_CODE', this.user.resellerCode);
+    } else {
+      localStorage.removeItem('RESELLER_CODE');
+    }
     localStorage.setItem('LOGIN_DATE', new Date().toDateString());
   },
   
@@ -72,7 +79,7 @@ export const store = reactive({
   },
   
   logout() {
-    this.user = { name: 'Guest', store: '', shift: '', email: '' };
+    this.user = { name: 'Guest', store: '', shift: '', email: '', resellerCode: '' };
     this.status = { isAbsen: false, jamMasuk: '-' };
     this.stockCache = [];
     this.dashboardCache = null;
@@ -85,6 +92,7 @@ export const store = reactive({
     localStorage.removeItem('STORE_NAME');
     localStorage.removeItem('USER_SHIFT');
     localStorage.removeItem('USER_EMAIL');
+    localStorage.removeItem('RESELLER_CODE');
     localStorage.removeItem('IS_ABSEN');
     localStorage.removeItem('JAM_MASUK');
     localStorage.removeItem('LOGIN_DATE');
