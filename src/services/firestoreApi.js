@@ -51,6 +51,23 @@ export function canUseFirestoreStock() {
   return import.meta.env.VITE_USE_FIRESTORE_STOCK === 'true' && isFirebaseConfigured
 }
 
+const FS_META_CACHE_PREFIX = 'FS_STOCK_META_V1_'
+
+function readFsMetaCache(resellerCode, shiftId) {
+  try {
+    const raw = localStorage.getItem(`${FS_META_CACHE_PREFIX}${resellerCode}_${shiftId}`)
+    return raw ? JSON.parse(raw) : null
+  } catch (e) {
+    return null
+  }
+}
+
+function writeFsMetaCache(resellerCode, shiftId, value) {
+  try {
+    localStorage.setItem(`${FS_META_CACHE_PREFIX}${resellerCode}_${shiftId}`, JSON.stringify(value))
+  } catch (e) {}
+}
+
 export async function firestoreGetStok(payload) {
   const resellerCode = getResellerCode(payload)
   if (!resellerCode) {
@@ -63,36 +80,54 @@ export async function firestoreGetStok(payload) {
   const basePath = `resellers/${resellerCode}`
   const snapshotRef = doc(db, `${basePath}/shift_snapshots/${shiftId}`)
 
-  // Baca snapshot dulu untuk mengetahui tanggal shift aktif (penting saat lewat jam 00:00 sebelum rollover 04:00-05:00)
+  // Baca snapshot dulu (1 read) untuk cek activeDate & timestamp perubahan.
+  // Jika timestamp comments/expenses sama dengan cache lokal, lewati getDocs untuk hemat read!
   const snapDoc = await getDoc(snapshotRef)
-  const activeDate = (snapDoc.exists() && snapDoc.data()?.date) ? String(snapDoc.data().date) : today
+  const snapData = snapDoc.exists() ? (snapDoc.data() || {}) : {}
+  const activeDate = snapData.date ? String(snapData.date) : today
+  const commentsUpdatedAt = String(snapData.commentsUpdatedAt ?? '0')
+  const expensesUpdatedAt = String(snapData.expensesUpdatedAt ?? '0')
+  const metaCache = readFsMetaCache(resellerCode, shiftId)
+  const sameDate = Boolean(metaCache && metaCache.activeDate === activeDate)
 
-  const commentsQuery = query(collection(db, `${basePath}/stock_comments`), where('date', '==', activeDate))
-  const expensesQuery = query(collection(db, `${basePath}/expenses`), where('date', '==', activeDate))
+  const needComments = !sameDate || metaCache.commentsUpdatedAt !== commentsUpdatedAt || !metaCache.commentsByKey
+  const needExpenses = !sameDate || metaCache.expensesUpdatedAt !== expensesUpdatedAt || !Array.isArray(metaCache.expenseResults)
 
-  // Hemat read (no-cost): hanya baca komentar & pengeluaran sesuai tanggal shift aktif.
-  // Koleksi stocks penuh hanya dibaca sebagai fallback jika snapshot belum ada.
-  const [commentsSnap, expensesSnap] = await Promise.all([
-    getDocs(commentsQuery),
-    getDocs(expensesQuery)
-  ])
+  const readTasks = []
+  if (needComments) {
+    readTasks.push(getDocs(query(collection(db, `${basePath}/stock_comments`), where('date', '==', activeDate))))
+  } else {
+    readTasks.push(Promise.resolve(null))
+  }
+  if (needExpenses) {
+    readTasks.push(getDocs(query(collection(db, `${basePath}/expenses`), where('date', '==', activeDate))))
+  } else {
+    readTasks.push(Promise.resolve(null))
+  }
 
-  const activeComments = {}
-  commentsSnap.forEach((d) => {
-    const c = d.data()
-    if (!c) return
-    const key = String(c.itemCode || c.itemName || d.id).toLowerCase()
-    if (!activeComments[key]) activeComments[key] = {}
-    if (String(c.correctionField || '').toUpperCase() === 'TOPUP_STOCK') {
-      activeComments[key].topup = { id: d.id, value: c.reportedValue ?? '' }
-    } else {
-      activeComments[key].awal = { id: d.id, value: c.reportedValue ?? '' }
-    }
-  })
+  const [commentsSnap, expensesSnap] = await Promise.all(readTasks)
 
-  const snapshotItems = snapDoc.exists() && Array.isArray(snapDoc.data()?.items)
-    ? snapDoc.data().items
-    : null
+  let activeComments = sameDate && metaCache.commentsByKey ? metaCache.commentsByKey : {}
+  if (commentsSnap) {
+    activeComments = {}
+    commentsSnap.forEach((d) => {
+      const c = d.data()
+      if (!c) return
+      const isTopup = String(c.correctionField || '').toUpperCase() === 'TOPUP_STOCK'
+      const entry = { id: d.id, value: c.reportedValue ?? '' }
+      const keys = new Set()
+      if (c.itemCode) keys.add(String(c.itemCode).trim().toLowerCase())
+      if (c.itemName) keys.add(String(c.itemName).trim().toLowerCase())
+      if (keys.size === 0) keys.add(String(d.id).toLowerCase())
+      keys.forEach((key) => {
+        if (!activeComments[key]) activeComments[key] = {}
+        if (isTopup) activeComments[key].topup = entry
+        else activeComments[key].awal = entry
+      })
+    })
+  }
+
+  const snapshotItems = Array.isArray(snapData.items) ? snapData.items : null
 
   let rawItems = snapshotItems
   if (!rawItems || rawItems.length === 0) {
@@ -101,8 +136,9 @@ export async function firestoreGetStok(payload) {
   }
 
   const results = rawItems.map((item, idx) => {
-    const itemKey = String(item.itemCode || item.itemName || item.id || idx).toLowerCase()
-    const comment = activeComments[itemKey] || {}
+    const codeKey = String(item.itemCode || item.id || '').trim().toLowerCase()
+    const nameKey = String(item.itemName || item.nama || '').trim().toLowerCase()
+    const comment = (codeKey && activeComments[codeKey]) || (nameKey && activeComments[nameKey]) || {}
     return {
       id: item.id || item.itemId || item.itemCode || String(idx),
       itemCode: item.itemCode || item.id || '',
@@ -124,29 +160,39 @@ export async function firestoreGetStok(payload) {
     }
   })
 
-  const expenseResults = []
-  expensesSnap.forEach((d) => {
-    const e = d.data() || {}
-    if (e.date && e.date !== activeDate) return
-    if (e.shiftId && e.shiftId !== shiftId) return
-    expenseResults.push({
-      id: e.id || d.id,
-      row: d.id,
-      kategori: 'Pengeluaran',
-      brand: '-',
-      nama: e.note || e.ket || 'Biaya',
-      awal: '0',
-      topup: '0',
-      stok: '0',
-      harga: String(e.amount ?? e.nominal ?? 0),
-      tipe: 'uang',
-      timeString: e.timeString || '',
-      createdAt: e.createdAt || 0
+  let expenseResults = sameDate && Array.isArray(metaCache.expenseResults) ? metaCache.expenseResults : []
+  if (expensesSnap) {
+    expenseResults = []
+    expensesSnap.forEach((d) => {
+      const e = d.data() || {}
+      if (e.date && e.date !== activeDate) return
+      if (e.shiftId && e.shiftId !== shiftId) return
+      expenseResults.push({
+        id: e.id || d.id,
+        row: d.id,
+        kategori: 'Pengeluaran',
+        brand: '-',
+        nama: e.note || e.ket || 'Biaya',
+        awal: '0',
+        topup: '0',
+        stok: '0',
+        harga: String(e.amount ?? e.nominal ?? 0),
+        tipe: 'uang',
+        timeString: e.timeString || '',
+        createdAt: e.createdAt || 0
+      })
     })
-  })
-  expenseResults.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    expenseResults.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+  }
 
-  const snapData = snapDoc.exists() ? (snapDoc.data() || {}) : {}
+  writeFsMetaCache(resellerCode, shiftId, {
+    activeDate,
+    commentsUpdatedAt,
+    expensesUpdatedAt,
+    commentsByKey: activeComments,
+    expenseResults
+  })
+
   const uangCashResults = Array.isArray(snapData.uangCash)
     ? snapData.uangCash.map((u, i) => ({
         kategori: 'Uang',
@@ -357,9 +403,23 @@ export async function firestoreSaveStockComment(payload) {
   if (!resellerCode) return { success: false, msg: 'Kode reseller belum diatur.' }
   const shift = normalizeShift(payload?.shift || localStorage.getItem('USER_SHIFT'))
   const shiftId = getShiftId(shift)
-  const commentId = payload?.baris || makeDocId('cmt', `${shiftId}_${payload?.produk || payload?.nama}_${payload?.tipe || 'awal'}`)
-  const isTopup = String(payload?.komentar || payload?.tipe || '').toLowerCase().includes('topup')
-  const snapDoc = await getDoc(doc(db, `resellers/${resellerCode}/shift_snapshots/${shiftId}`))
+  const itemName = String(payload?.produk || payload?.nama || '').trim()
+  const itemCode = String(payload?.itemCode || itemName).trim()
+  const fieldRaw = String(payload?.tipeMasalah || payload?.tipe || payload?.komentar || 'awal').toLowerCase()
+  const isTopup = fieldRaw.includes('topup')
+  const commentId = String(
+    payload?.row ||
+      payload?.baris ||
+      payload?.id ||
+      makeDocId('cmt', `${shiftId}_${itemCode}_${isTopup ? 'topup' : 'awal'}`)
+  ).trim()
+  const reportedValue = Number(String(payload?.nilaiBaru ?? payload?.komentar ?? '').replace(/[^\d-]/g, '')) || 0
+  const commentText = payload?.komentar
+    ? String(payload.komentar)
+    : `Lapor ${payload?.tipeMasalah || (isTopup ? 'Topup' : 'Awal')}: ${reportedValue} (Sys:${payload?.nilaiLama ?? 0})`
+  const nowMs = Date.now()
+  const snapRef = doc(db, `resellers/${resellerCode}/shift_snapshots/${shiftId}`)
+  const snapDoc = await getDoc(snapRef)
   const activeDate = (snapDoc.exists() && snapDoc.data()?.date) ? String(snapDoc.data().date) : getTodayDateStr()
 
   await setDoc(
@@ -369,25 +429,30 @@ export async function firestoreSaveStockComment(payload) {
       date: activeDate,
       shift,
       shiftId,
-      itemCode: payload?.itemCode || payload?.produk || '',
-      itemName: payload?.produk || payload?.nama || '',
+      itemCode,
+      itemName,
       correctionField: isTopup ? 'TOPUP_STOCK' : 'INITIAL_STOCK',
-      reportedValue: Number(String(payload?.komentar || '').replace(/[^\d]/g, '')) || 0,
-      comment: String(payload?.komentar || ''),
+      reportedValue,
+      comment: commentText,
       operator: String(payload?.user || localStorage.getItem('USER_NAME') || ''),
-      createdAt: Date.now()
+      createdAt: nowMs
     },
     { merge: true }
   )
+  await setDoc(snapRef, { commentsUpdatedAt: nowMs }, { merge: true })
 
   return { success: true, msg: 'Laporan berhasil disimpan ke Firestore!', data: { row: commentId } }
 }
 
 export async function firestoreDeleteStockComment(payload) {
   const resellerCode = getResellerCode(payload)
-  const commentId = String(payload?.baris || payload?.id || '').trim()
+  const commentId = String(payload?.row || payload?.baris || payload?.id || '').trim()
   if (!resellerCode || !commentId) return { success: false, msg: 'ID laporan tidak valid.' }
+  const shift = normalizeShift(payload?.shift || localStorage.getItem('USER_SHIFT'))
+  const shiftId = getShiftId(shift)
+  const nowMs = Date.now()
   await deleteDoc(doc(db, `resellers/${resellerCode}/stock_comments/${commentId}`))
+  await setDoc(doc(db, `resellers/${resellerCode}/shift_snapshots/${shiftId}`), { commentsUpdatedAt: nowMs }, { merge: true })
   return { success: true, msg: 'Laporan berhasil dihapus dari Firestore!' }
 }
 

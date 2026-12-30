@@ -10,7 +10,19 @@ import {
 } from './firestoreApi'
 
 const apiCache = new Map();
-const CACHE_TTL = 15000; // 15 detik cache dalam memori untuk mencegah request berulang
+const CACHE_TTL = 30000; // 30 detik cache dalam memori untuk mencegah request berulang
+
+function notifyAppsScriptAsync(action, payload) {
+  const url = import.meta.env.VITE_API_URL;
+  if (!url || url.includes('YOUR_SCRIPT_ID')) return;
+  fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ action, payload })
+  }).catch((err) => {
+    console.warn(`Apps Script mirror ${action} failed:`, err);
+  });
+}
 
 export async function callApi(action, payload, options = {}) {
   const { forceRefresh = false } = options;
@@ -18,18 +30,41 @@ export async function callApi(action, payload, options = {}) {
   // Routing bertahap ke Firestore untuk aksi stok opname saat VITE_USE_FIRESTORE_STOCK=true
   if (canUseFirestoreStock()) {
     try {
-      if (action === 'getStok') return await firestoreGetStok(payload);
+      if (action === 'getStok') {
+        const cacheKey = JSON.stringify({ action: 'fs_getStok', payload });
+        const now = Date.now();
+        if (!forceRefresh && apiCache.has(cacheKey)) {
+          const cached = apiCache.get(cacheKey);
+          if (now - cached.timestamp < CACHE_TTL) {
+            return cached.data;
+          }
+        }
+        const fsRes = await firestoreGetStok(payload);
+        if (fsRes && fsRes.success) {
+          apiCache.set(cacheKey, { data: fsRes, timestamp: now });
+        }
+        return fsRes;
+      }
       if (action === 'batchUpdateStok') {
         clearApiCache();
         return await firestoreBatchUpdateStok(payload);
       }
       if (action === 'simpanLaporanSalah' || action === 'editLaporanSalah') {
         clearApiCache();
-        return await firestoreSaveStockComment(payload);
+        const fsRes = await firestoreSaveStockComment(payload);
+        if (fsRes && fsRes.success) {
+          // Opsi A: tetap kirim ke Apps Script agar log sheet & bot WA (Fonnte) auto kirim pesan
+          notifyAppsScriptAsync(action, payload);
+        }
+        return fsRes;
       }
       if (action === 'hapusLaporanSalah') {
         clearApiCache();
-        return await firestoreDeleteStockComment(payload);
+        const fsRes = await firestoreDeleteStockComment(payload);
+        if (fsRes && fsRes.success) {
+          notifyAppsScriptAsync(action, payload);
+        }
+        return fsRes;
       }
       if (action === 'batchTambahPengeluaran') {
         clearApiCache();

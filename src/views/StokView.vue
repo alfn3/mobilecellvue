@@ -1008,6 +1008,7 @@ const openModalLapor = (item, field, sysVal) => {
               const res = await callApi('editLaporanSalah', {
               row: logRow,
               toko: store.user.store,
+              itemCode: item.itemCode || item.id || '',
               produk: item.nama,
               kategori: item.kategori || '',
               brand: item.brand || '',
@@ -1017,7 +1018,7 @@ const openModalLapor = (item, field, sysVal) => {
               user: store.user.name
             })
             Swal.close()
-            if (res.success) { Swal.fire('Sukses', 'Laporan berhasil diupdate!', 'success'); loadStock() }
+            if (res.success) { Swal.fire('Sukses', 'Laporan berhasil diupdate!', 'success'); loadStock(true) }
             else Swal.fire('Gagal', res.msg || 'Terjadi kesalahan.', 'error')
           }
         })
@@ -1042,13 +1043,14 @@ const openModalLapor = (item, field, sysVal) => {
             const res = await callApi('hapusLaporanSalah', { 
               row: logRow,
               toko: store.user.store,
+              itemCode: item.itemCode || item.id || '',
               produk: item.nama,     // <-- tambahkan
               kategori: item.kategori || '',
               brand: item.brand || '', // <-- tambahkan (kalau kamu sudah update cariBarisLogOtomatis di backend)
               user: store.user.name
             })
             Swal.close()
-            if (res.success) { Swal.fire('Sukses', 'Laporan berhasil dihapus!', 'success'); loadStock() }
+            if (res.success) { Swal.fire('Sukses', 'Laporan berhasil dihapus!', 'success'); loadStock(true) }
             else Swal.fire('Gagal', res.msg || 'Terjadi kesalahan.', 'error')
           }
         })
@@ -1104,6 +1106,7 @@ const openModalLapor = (item, field, sysVal) => {
       const payload = {
         user: store.user.name,
         toko: store.user.store,
+        itemCode: item.itemCode || item.id || '',
         kategori: item.kategori,
         nama: item.nama,
         brand: item.brand || '',
@@ -1115,7 +1118,7 @@ const openModalLapor = (item, field, sysVal) => {
       Swal.fire({ title: 'Mengirim Laporan...', didOpen: () => Swal.showLoading() })
       const res = await callApi('simpanLaporanSalah', payload)
       Swal.close()
-      if (res.success) { Swal.fire('Terkirim', 'Laporan berhasil dikirim.', 'success'); loadStock(false) }
+      if (res.success) { Swal.fire('Terkirim', 'Laporan berhasil dikirim.', 'success'); loadStock(true) }
       else Swal.fire('Gagal', res.msg || 'Gagal mengirim laporan.', 'error')
     }
   })
