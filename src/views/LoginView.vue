@@ -78,7 +78,8 @@ const handleLogin = async () => {
       nama: res.data.user.nama,
       konter: res.data.user.konter,
       shift: res.data.user.shift,
-      email: email.value.trim()
+      email: email.value.trim(),
+      kodeReseller: res.data.user.kodeReseller || ''
     })
     
     // Save target location (lat/long radius) if needed

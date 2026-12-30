@@ -691,7 +691,7 @@ function loginUser(payload) {
       const headers = dataLoc[0] ? dataLoc[0].map(h => String(h || '').trim().toLowerCase()) : [];
       const idxReseller = headers.indexOf('kode_reseller');
       for (let j = 1; j < dataLoc.length; j++) {
-        if (String(dataLoc[j][0]).toLowerCase() === String(user.konter).toLowerCase()) {
+        if (String(dataLoc[j][0]).trim().toLowerCase() === String(user.konter).trim().toLowerCase()) {
           user.kodeReseller = (idxReseller >= 0 ? String(dataLoc[j][idxReseller] || '').trim() : String(dataLoc[j][4] || '').trim()).toUpperCase();
           break;
         }

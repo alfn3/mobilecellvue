@@ -745,7 +745,11 @@ const loadStock = async (forceRefresh = false) => {
   loading.value = true
   
   try {
-    const res = await callApi('getStok', { toko: store.user.store }, { forceRefresh })
+    const res = await callApi('getStok', {
+      toko: store.user.store,
+      kodeReseller: store.user.resellerCode || '',
+      shift: store.user.shift || ''
+    }, { forceRefresh })
     
     if (res && res.success === true) {
       revealedCash.value = []
