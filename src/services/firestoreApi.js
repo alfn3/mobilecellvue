@@ -51,7 +51,7 @@ export function canUseFirestoreStock() {
   return import.meta.env.VITE_USE_FIRESTORE_STOCK === 'true' && isFirebaseConfigured
 }
 
-const FS_META_CACHE_PREFIX = 'FS_STOCK_META_V1_'
+const FS_META_CACHE_PREFIX = 'FS_STOCK_META_V2_'
 
 function readFsMetaCache(resellerCode, shiftId) {
   try {
@@ -113,6 +113,7 @@ export async function firestoreGetStok(payload) {
     commentsSnap.forEach((d) => {
       const c = d.data()
       if (!c) return
+      if (c.shiftId && c.shiftId !== shiftId) return
       const isTopup = String(c.correctionField || '').toUpperCase() === 'TOPUP_STOCK'
       const entry = { id: d.id, value: c.reportedValue ?? '' }
       const keys = new Set()
