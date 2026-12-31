@@ -392,6 +392,80 @@ export async function firestoreBatchUpdateStok(payload) {
 
   await setDoc(snapRef, snapUpdate, { merge: true })
 
+  // Mirror stok akhir Shift 1 (TODAY_PAGI) -> stok awal Shift 2 (TODAY_SORE) secara instan (+1 read, +1 write)
+  if (shiftId === 'TODAY_PAGI' && (snapshotItems.length > 0 || newSaldoElektrikAkhir !== null)) {
+    try {
+      const soreRef = doc(db, `${basePath}/shift_snapshots/TODAY_SORE`)
+      const soreSnap = await getDoc(soreRef)
+      const soreData = soreSnap.exists() ? (soreSnap.data() || {}) : {}
+      const soreUpdate = {
+        shiftId: 'TODAY_SORE',
+        shift: 'SORE',
+        date: soreData.date ? String(soreData.date) : activeDate,
+        status: soreData.status || 'OPEN',
+        updatedAt: nowMs,
+        updatedBy: operator
+      }
+
+      if (snapshotItems.length > 0) {
+        const soreMap = new Map()
+        const soreNameToKey = new Map()
+        if (Array.isArray(soreData.items)) {
+          soreData.items.forEach((it) => {
+            const key = it.itemId || it.itemCode
+            if (!key) return
+            soreMap.set(key, { ...it })
+            const normName = String(it.itemName || '').trim().toLowerCase()
+            if (normName) soreNameToKey.set(normName, key)
+          })
+        }
+
+        snapshotItems.forEach((it) => {
+          const directKey = it.itemId || it.itemCode
+          const normName = String(it.itemName || '').trim().toLowerCase()
+          const targetKey = soreMap.has(directKey)
+            ? directKey
+            : (normName && soreNameToKey.has(normName) ? soreNameToKey.get(normName) : directKey)
+          const prev = soreMap.get(targetKey)
+          const nextAwal = Number(it.physicalStock) || 0
+
+          if (prev) {
+            const prevTopup = Number(prev.topupStock) || 0
+            const prevSisa = Number(prev.physicalStock) || 0
+            soreMap.set(targetKey, {
+              ...prev,
+              initialStock: nextAwal,
+              soldStock: Math.max(0, nextAwal + prevTopup - prevSisa)
+            })
+          } else {
+            soreMap.set(targetKey, {
+              itemId: it.itemId,
+              itemCode: it.itemCode,
+              itemName: it.itemName,
+              category: it.category,
+              subCategory: it.subCategory,
+              initialStock: nextAwal,
+              topupStock: 0,
+              physicalStock: nextAwal,
+              soldStock: 0,
+              unitPrice: it.unitPrice
+            })
+          }
+        })
+
+        soreUpdate.items = Array.from(soreMap.values())
+      }
+
+      if (newSaldoElektrikAkhir !== null) {
+        soreUpdate.saldoElektrikAwal = newSaldoElektrikAkhir
+      }
+
+      await setDoc(soreRef, soreUpdate, { merge: true })
+    } catch (mirrorErr) {
+      console.warn('Gagal mirror stok akhir Shift 1 ke stok awal Shift 2:', mirrorErr)
+    }
+  }
+
   return {
     success: true,
     msg: `${items.length} Data Berhasil Diupdate (Firestore)!`,
